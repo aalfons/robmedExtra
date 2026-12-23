@@ -137,6 +137,8 @@ shinyUI(fluidPage(
         ),
         # output panel on right hand side
         mainPanel(
+          # error or warning messages
+          uiOutput("message_ROBMED"),
           # diagnostic plot
           uiOutput("plot_ROBMED_header"),
           # TODO: allow plot height to scale with the number of regressions
@@ -160,6 +162,8 @@ shinyUI(fluidPage(
         ),
         # output panel on right hand side
         mainPanel(
+          # error or warning messages
+          uiOutput("message_OLS_boot"),
           # model and test summaries
           uiOutput("summary_OLS_boot_header"),
           verbatimTextOutput("summary_OLS_boot")

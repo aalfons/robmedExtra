@@ -86,6 +86,83 @@ get_variable_selection_error <- function(y, x, m) {
 }
 
 
+# evaluate an expression (such as test_mediation()) while catching any errors
+# and warnings
+eval_mediation <- function(expr, envir) {
+  warnings <- character()
+  error <- NULL
+  value <- tryCatch(
+    withCallingHandlers(
+      eval(expr, envir = envir),
+      warning = function(w) {
+        warnings <<- c(warnings, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    ),
+    error = function(e) {
+      error <<- conditionMessage(e)
+      NULL
+    }
+  )
+  list(value = value, warnings = unique(warnings), error = error)
+}
+
+
+# construct UI elements for errors and warnings from mediation analysis,
+# including common issues and suggestions
+get_mediation_message <- function(info, robust = TRUE) {
+  if (is.null(info)) return(NULL)
+  error <- info$error
+  warnings <- info$warnings
+  have_error <- !is.null(error)
+  have_warnings <- length(warnings) > 0L
+  if (!have_error && !have_warnings) return(NULL)
+  # list common issues and suggestions
+  suggestions <- tags$ul(
+    tags$li("Check your data for missing values (NA), too few complete",
+            "observations, or variables with zero variance (constant values)."),
+    tags$li("Check whether any selected variables are identical or exact",
+            "linear combinations of other variables (perfect fit or",
+            "collinearity)."),
+    tags$li("Try increasing the number of bootstrap samples (e.g., 5000 or",
+            "more)."),
+    if (robust) {
+      tags$li("If the robust MM-estimator fails to converge, check for many",
+              "tied or discrete values, try increasing the maximum number of",
+              "iterations under advanced options, or compare with the OLS",
+              "bootstrap.")
+    }
+  )
+  # construct UI elements for error and/or warnings
+  elements <- list()
+  if (have_error) {
+    elements <- c(elements, list(
+      h3("Error"),
+      error_text(strong("Error message:"), error)
+    ))
+  }
+  if (have_warnings) {
+    warning_header <- if (have_error) {
+      warning_text(strong("Warning(s) prior to error:"))
+    } else {
+      tagList(
+        h3(if (length(warnings) == 1L) "Warning" else "Warnings"),
+        warning_text(strong("The following warning(s) occurred:"))
+      )
+    }
+    elements <- c(elements, list(
+      warning_header,
+      tags$ul(lapply(warnings, tags$li))
+    ))
+  }
+  elements <- c(elements, list(
+    p("Please check the following common issues and suggestions:"),
+    suggestions
+  ))
+  do.call(tagList, elements)
+}
+
+
 # wrapper function to deparse command with certain arguments
 # split ... character string for splitting the commands. Currently only ", "
 #           for splitting after arguments or " + " for splitting after the plus
@@ -334,6 +411,9 @@ shinyServer(function(input, output, session) {
   # initialize reactive values for snapshots of inputs when buttons are pressed
   used_inputs <- reactiveValues()
 
+  # initialize reactive values for error and warning messages
+  messages <- reactiveValues(ROBMED = NULL, OLS_boot = NULL)
+
   # information on R and relevant packages
   R_version <- paste(R.Version()[c("major", "minor")], collapse = ".")
   robmed_version <- toString(packageVersion("robmed"))
@@ -485,6 +565,8 @@ shinyServer(function(input, output, session) {
     used_inputs$OLS_boot <- NULL
     used_inputs$table <- NULL
     used_inputs$plot <- NULL
+    messages$ROBMED <- NULL
+    messages$OLS_boot <- NULL
     values$download <- NULL
   })
 
@@ -601,6 +683,9 @@ shinyServer(function(input, output, session) {
     used_inputs$OLS_boot <- NULL
     used_inputs$table <- NULL
     used_inputs$plot <- NULL
+    # clean up reactive values for error and warning messages
+    messages$ROBMED <- NULL
+    messages$OLS_boot <- NULL
     # clean up reactive value for files to export
     values$download <- NULL
   }, ignoreInit = TRUE)
@@ -679,11 +764,17 @@ shinyServer(function(input, output, session) {
     used_inputs$ROBMED <- NULL
     used_inputs$table <- NULL
     used_inputs$plot <- NULL
+    messages$ROBMED <- NULL
     values$download <- NULL
     # construct command to set the seed of the random number generator
     if (isTruthy(values$seed)) {
       command_seed <- call("set.seed", values$seed)
-      eval(command_seed, envir = session_env)
+      res_seed <- eval_mediation(command_seed, envir = session_env)
+      if (!is.null(res_seed$error)) {
+        messages$ROBMED <- list(error = res_seed$error,
+                                warnings = res_seed$warnings)
+        return()
+      }
     } else command_seed <- NULL
     # construct command for control object for MM-estimator
     use_control <- isTruthy(input$efficiency) && isTruthy(input$max_iterations)
@@ -692,7 +783,12 @@ shinyServer(function(input, output, session) {
                                   efficiency = input$efficiency,
                                   max_iterations = input$max_iterations)
       command_ctrl <- call("<-", as.name("ctrl"), command_reg_control)
-      eval(command_ctrl, envir = session_env)
+      res_ctrl <- eval_mediation(command_ctrl, envir = session_env)
+      if (!is.null(res_ctrl$error)) {
+        messages$ROBMED <- list(error = res_ctrl$error,
+                                warnings = res_ctrl$warnings)
+        return()
+      }
     } else command_ctrl <- NULL
     # construct command to perform ROBMED
     command_test_mediation <- call("test_mediation",
@@ -710,10 +806,22 @@ shinyServer(function(input, output, session) {
     if (use_control) command_test_mediation$control <- as.name("ctrl")
     command_robust_boot <- call("<-", as.name("robust_boot"),
                                 command_test_mediation)
-    eval(command_robust_boot, envir = session_env)
-    # construct command to show summary
+    res_mediation <- eval_mediation(command_robust_boot, envir = session_env)
+    if (!is.null(res_mediation$error)) {
+      messages$ROBMED <- list(error = res_mediation$error,
+                              warnings = res_mediation$warnings)
+      return()
+    }
+    # construct command to show summary and check for errors/warnings
     command_summary <- call("summary", as.name("robust_boot"),
                             type = values$type, plot = FALSE)
+    res_summary <- eval_mediation(command_summary, envir = session_env)
+    all_warnings <- unique(c(res_mediation$warnings, res_summary$warnings))
+    if (!is.null(res_summary$error)) {
+      messages$ROBMED <- list(error = res_summary$error,
+                              warnings = all_warnings)
+      return()
+    }
     # construct command to show diagnostic plot
     command_weight_plot <- call("weight_plot", as.name("robust_boot"))
     command_scale <- call("scale_color_manual", "",
@@ -722,7 +830,15 @@ shinyServer(function(input, output, session) {
     command_plot <- call("+", call("+", command_weight_plot, command_scale),
                          command_theme)
     command_p <- call("<-", as.name("p"), command_plot)
-    eval(command_p, envir = session_env)
+    res_plot <- eval_mediation(command_p, envir = session_env)
+    if (!is.null(res_plot$error)) {
+      messages$ROBMED <- list(error = res_plot$error, warnings = all_warnings)
+      return()
+    }
+    # store any warnings produced by test_mediation() or summary()
+    if (length(all_warnings) > 0L) {
+      messages$ROBMED <- list(error = NULL, warnings = all_warnings)
+    }
     # update reactive value with list of commands to perform ROBMED
     # (which are evaluated to create output and written to replication script)
     commands_ROBMED <- list(seed = command_seed,
@@ -780,6 +896,11 @@ shinyServer(function(input, output, session) {
 
   ## Render outputs for the 'ROBMED' tab -----
 
+  # show error or warning messages for ROBMED in main panel
+  output$message_ROBMED <- renderUI({
+    get_mediation_message(messages$ROBMED, robust = TRUE)
+  })
+
   # show diagnostic plot for ROBMED in main panel
   output$plot_ROBMED_header <- renderUI({
     req(commands$ROBMED)
@@ -797,7 +918,7 @@ shinyServer(function(input, output, session) {
   })
   output$summary_ROBMED <- renderPrint({
     req(commands$ROBMED)
-    eval(commands$ROBMED$summary, envir = session_env)
+    suppressWarnings(eval(commands$ROBMED$summary, envir = session_env))
   })
 
 
@@ -860,11 +981,17 @@ shinyServer(function(input, output, session) {
     used_inputs$OLS_boot <- NULL
     used_inputs$table <- NULL
     used_inputs$plot <- NULL
+    messages$OLS_boot <- NULL
     values$download <- NULL
     # construct command to set the seed of the random number generator
     if (isTruthy(values$seed)) {
       command_seed <- call("set.seed", values$seed)
-      eval(command_seed, envir = session_env)
+      res_seed <- eval_mediation(command_seed, envir = session_env)
+      if (!is.null(res_seed$error)) {
+        messages$OLS_boot <- list(error = res_seed$error,
+                                  warnings = res_seed$warnings)
+        return()
+      }
     } else command_seed <- NULL
     # construct command to perform the OLS bootstrap
     command_test_mediation <- call("test_mediation",
@@ -880,9 +1007,25 @@ shinyServer(function(input, output, session) {
     command_test_mediation$robust <- FALSE
     if (length(input$m) > 1L) command_test_mediation$model = input$model
     command_ols_boot <- call("<-", as.name("ols_boot"), command_test_mediation)
-    eval(command_ols_boot, envir = session_env)
-    # construct command to show summary
+    res_mediation <- eval_mediation(command_ols_boot, envir = session_env)
+    if (!is.null(res_mediation$error)) {
+      messages$OLS_boot <- list(error = res_mediation$error,
+                                warnings = res_mediation$warnings)
+      return()
+    }
+    # construct command to show summary and check for errors/warnings
     command_summary <- call("summary", as.name("ols_boot"), type = values$type)
+    res_summary <- eval_mediation(command_summary, envir = session_env)
+    all_warnings <- unique(c(res_mediation$warnings, res_summary$warnings))
+    if (!is.null(res_summary$error)) {
+      messages$OLS_boot <- list(error = res_summary$error,
+                                warnings = all_warnings)
+      return()
+    }
+    # store any warnings produced by test_mediation() or summary()
+    if (length(all_warnings) > 0L) {
+      messages$OLS_boot <- list(error = NULL, warnings = all_warnings)
+    }
     # update reactive value with list of commands to perform the OLS bootstrap
     # (which are evaluated to create output and written to replication script)
     commands_OLS_boot <- list(seed = command_seed,
@@ -937,6 +1080,11 @@ shinyServer(function(input, output, session) {
 
   ## Render outputs for the 'OLS Bootstrap' tab -----
 
+  # show error or warning messages for the OLS bootstrap in main panel
+  output$message_OLS_boot <- renderUI({
+    get_mediation_message(messages$OLS_boot, robust = FALSE)
+  })
+
   # show summary for the OLS bootstrap in main panel
   output$summary_OLS_boot_header <- renderUI({
     req(commands$OLS_boot)
@@ -944,7 +1092,7 @@ shinyServer(function(input, output, session) {
   })
   output$summary_OLS_boot <- renderPrint({
     req(commands$OLS_boot)
-    eval(commands$OLS_boot$summary, envir = session_env)
+    suppressWarnings(eval(commands$OLS_boot$summary, envir = session_env))
   })
 
 
